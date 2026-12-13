@@ -699,7 +699,11 @@ const SWEEP_PER_BOARD_TIMEOUT_MS = 20_000;
 const DEFAULT_SWEEP_BOARDS = 120;
 const DEFAULT_SWEEP_MAX_ROWS = 5000;
 
-type SweepFetcher = (token: string, query: string) => Promise<RawJob[]>;
+type SweepFetcher = (
+  token: string,
+  query: string,
+  signal?: AbortSignal,
+) => Promise<RawJob[]>;
 
 // Registry provider id -> adapter, all `(token, query)`. `breezy` /
 // `pinpointhq` are the registry's host-table ids for the breezyhr / pinpoint
@@ -885,10 +889,13 @@ async function sweepBatchAtCursor(
         }
         return pages;
       },
-      fetchBoard: async (provider, token, query) => {
+      // The per-board AbortSignal is forwarded to adapters that accept one
+      // (greenhouse today): a board that exceeds the sweep timeout is aborted
+      // instead of keeping its download/parse alive after the worker moved on.
+      fetchBoard: async (provider, token, query, _companyName, signal) => {
         const adapter = SWEEP_PROVIDER_ADAPTERS[provider];
         if (!adapter) throw new Error(`unsupported sweep provider: ${provider}`);
-        return adapter(token, query);
+        return adapter(token, query, signal);
       },
       persist: async (rows) => (await upsertDiscoveredJobs(rows)).length,
       // Registry write-back: keep CompanyCareerPage honest so dead tokens back

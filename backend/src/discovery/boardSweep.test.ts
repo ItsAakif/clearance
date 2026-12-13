@@ -79,8 +79,20 @@ describe('sweepBoards - keyset cursor', () => {
     expect(second.nextCursor).toBe('p004');
     // A short batch is the exhaustion signal.
     expect(second.exhausted).toBe(true);
-    expect(fetchBoard).toHaveBeenCalledWith('workable', 'token-3', SWEEP_EMPTY_QUERY);
-    expect(fetchBoard).toHaveBeenCalledWith('workable', 'token-4', SWEEP_EMPTY_QUERY);
+    expect(fetchBoard).toHaveBeenCalledWith(
+      'workable',
+      'token-3',
+      SWEEP_EMPTY_QUERY,
+      undefined,
+      expect.any(AbortSignal),
+    );
+    expect(fetchBoard).toHaveBeenCalledWith(
+      'workable',
+      'token-4',
+      SWEEP_EMPTY_QUERY,
+      undefined,
+      expect.any(AbortSignal),
+    );
   });
 
   it('always fetches with the documented empty query', async () => {
@@ -90,7 +102,13 @@ describe('sweepBoards - keyset cursor', () => {
       options({ maxBoards: 5 }),
     );
     expect(SWEEP_EMPTY_QUERY).toBe('');
-    expect(fetchBoard).toHaveBeenCalledWith('workable', 'token-1', '');
+    expect(fetchBoard).toHaveBeenCalledWith(
+      'workable',
+      'token-1',
+      '',
+      undefined,
+      expect.any(AbortSignal),
+    );
   });
 });
 
@@ -180,6 +198,42 @@ describe('sweepBoards - timeout isolation', () => {
       { pageId: 'p002', provider: 'workable', reason: 'upstream 502' },
     ]);
   });
+
+  it('aborts a timed-out board fetch through the signal', async () => {
+    let signal: AbortSignal | undefined;
+    const fetchBoard = vi.fn(
+      (
+        _provider: string,
+        _token: string,
+        _query: string,
+        _companyName?: string,
+        boardSignal?: AbortSignal,
+      ) => {
+        signal = boardSignal;
+        // Reject when the sweep aborts, like a real fetch does. The timeout
+        // must still be reported as `timeout`, not as the abort error.
+        return new Promise<RawJob[]>((_resolve, reject) => {
+          boardSignal?.addEventListener('abort', () => reject(new Error('aborted')));
+        });
+      },
+    );
+
+    const result = await sweepBoards(
+      {
+        pages: async () => [page(1)],
+        fetchBoard,
+        persist: async (rows) => rows.length,
+      },
+      options({ maxBoards: 1, perBoardTimeoutMs: 5 }),
+    );
+
+    expect(result.failed).toBe(1);
+    expect(result.failures).toEqual([
+      { pageId: 'p001', provider: 'workable', reason: 'timeout' },
+    ]);
+    expect(signal).toBeDefined();
+    expect(signal!.aborted).toBe(true);
+  });
 });
 
 describe('sweepBoards - maxRows stop', () => {
@@ -230,6 +284,86 @@ describe('sweepBoards - dedupe before persist', () => {
     expect(new Set(persisted.map((r) => r.sourceUrl)).size).toBe(2);
     expect(result.rowsFetched).toBe(3);
     expect(result.rowsPersisted).toBe(2);
+  });
+});
+
+describe('sweepBoards - bounded persist chunks', () => {
+  it('persists as the byte budget fills instead of one whole-batch persist', async () => {
+    const persist = vi.fn(async (rows: RawJob[]) => rows.length);
+    const fetchBoard = vi.fn(async (_provider: string, token: string) => {
+      const n = Number(token.slice('token-'.length));
+      return [job(n, { description: 'x'.repeat(400) })];
+    });
+
+    const result = await sweepBoards(
+      {
+        pages: async () => [1, 2, 3, 4, 5].map((n) => page(n)),
+        fetchBoard,
+        persist,
+      },
+      options({ maxBoards: 5, concurrency: 1, maxChunkBytes: 1000 }),
+    );
+
+    // ~430 estimated bytes per row: boards 1-2 stay under the 1,000-byte
+    // budget, board 3 crosses it and flushes, and the tail flushes at the end.
+    expect(persist.mock.calls.length).toBe(2);
+    expect(persist.mock.calls[0][0].map((row) => row.externalId)).toEqual([
+      'ext-1',
+      'ext-2',
+      'ext-3',
+    ]);
+    expect(persist.mock.calls[1][0].map((row) => row.externalId)).toEqual([
+      'ext-4',
+      'ext-5',
+    ]);
+    expect(result.rowsFetched).toBe(5);
+    expect(result.rowsPersisted).toBe(5);
+  });
+
+  it('does not persist the same identity twice when it lands in two chunks', async () => {
+    const persist = vi.fn(async (rows: RawJob[]) => rows.length);
+    const fetchBoard = vi.fn(async () => [job(1, { description: 'x'.repeat(400) })]);
+
+    const result = await sweepBoards(
+      {
+        pages: async () => [1, 2, 3].map((n) => page(n)),
+        fetchBoard,
+        persist,
+      },
+      options({ maxBoards: 3, concurrency: 1, maxChunkBytes: 300 }),
+    );
+
+    // Each board fills a chunk on its own; dedupe per chunk yields the same
+    // canonical key three times, so only the first identity is persisted.
+    expect(persist).toHaveBeenCalledTimes(1);
+    expect(persist.mock.calls[0][0]).toHaveLength(1);
+    expect(result.rowsFetched).toBe(3);
+    expect(result.rowsPersisted).toBe(1);
+  });
+
+  it('rejects the batch on a persist error instead of failing the board', async () => {
+    const persist = vi.fn(async () => {
+      throw new Error('db down');
+    });
+    const recordPageResult = vi.fn();
+
+    // A persistence failure is not a board fetch outcome: the batch must fail
+    // loudly (as it did before chunking) instead of backing off a board that
+    // actually answered.
+    await expect(
+      sweepBoards(
+        {
+          pages: async () => [page(1)],
+          fetchBoard: async () => [job(1)],
+          persist,
+          recordPageResult,
+        },
+        options({ maxBoards: 1, concurrency: 1, maxChunkBytes: 1 }),
+      ),
+    ).rejects.toThrow('db down');
+
+    expect(persist).toHaveBeenCalledTimes(1);
+    expect(recordPageResult).not.toHaveBeenCalled();
   });
 });
 

@@ -13,10 +13,15 @@ import { fetcher, matchHaystack, type RawJob } from './http.js';
 // (GET /boards/{board}/jobs/{id}, same keyless host) and use its `content`
 // before accepting empty. On-demand only, per-row try/catch: a detail failure
 // keeps the row with an empty description and never fails the row.
-export async function fetchGreenhouseDetail(board: string, id: string | number): Promise<string> {
+export async function fetchGreenhouseDetail(
+  board: string,
+  id: string | number,
+  signal?: AbortSignal,
+): Promise<string> {
   try {
     const detail: any = await fetcher(
       `https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(board)}/jobs/${encodeURIComponent(String(id))}`,
+      signal,
     );
     return htmlToText(detail?.content || '');
   } catch {
@@ -24,9 +29,13 @@ export async function fetchGreenhouseDetail(board: string, id: string | number):
   }
 }
 
-export async function fetchGreenhouse(board: string, query: string): Promise<RawJob[]> {
+export async function fetchGreenhouse(
+  board: string,
+  query: string,
+  signal?: AbortSignal,
+): Promise<RawJob[]> {
   const base = `https://boards-api.greenhouse.io/v1/boards/${board}/jobs?content=true`;
-  const data = await fetcher(base);
+  const data = await fetcher(base, signal);
   const jobs: any[] = data.jobs || [];
   const needle = parseQuery(query);
   const rows: RawJob[] = jobs
@@ -53,8 +62,9 @@ export async function fetchGreenhouse(board: string, query: string): Promise<Raw
   // Bounded backfill, sequential: only rows with an empty list description hit
   // the detail endpoint, one at a time, each isolated by the helper's catch.
   for (const row of rows) {
+    if (signal?.aborted) break;
     if ((row.description ?? '').trim().length === 0 && row.externalId) {
-      const detailText = await fetchGreenhouseDetail(board, row.externalId);
+      const detailText = await fetchGreenhouseDetail(board, row.externalId, signal);
       if (detailText.trim().length > 0) row.description = detailText;
     }
   }

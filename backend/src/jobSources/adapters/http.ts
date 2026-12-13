@@ -47,9 +47,14 @@ export interface RawJob {
   postedAtRaw?: string;
 }
 
-export const fetcher = async (url: string): Promise<any> => {
+export const fetcher = async (url: string, signal?: AbortSignal): Promise<any> => {
+  // Optional abort signal: the catalogue sweep aborts a board fetch that
+  // exceeded its per-board timeout so the download/parse cannot keep running
+  // (and holding its body) after the worker moved on. Omitted everywhere else,
+  // which keeps this helper's behaviour unchanged for the other callers.
   const res = await fetch(url, {
     headers: { 'User-Agent': 'ClearanceJobBot/1.0 (+https://clearance.app)' },
+    ...(signal !== undefined ? { signal } : {}),
   });
   if (!res.ok) {
     // T902: structured HTTP failure so the crawler / classifier can read the

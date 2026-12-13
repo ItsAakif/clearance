@@ -180,8 +180,9 @@ describe('Deep /search - catalogue sweep wiring', () => {
     expect(Array.isArray(search.body)).toBe(true);
     expect(search.body).toHaveLength(1);
 
-    expect(fetchWorkableMock).toHaveBeenCalledWith('token-1', '');
-    expect(fetchWorkableMock).toHaveBeenCalledWith('token-2', '');
+    // Optional third arg: the sweep threads its per-board AbortSignal.
+    expect(fetchWorkableMock).toHaveBeenCalledWith('token-1', '', expect.any(AbortSignal));
+    expect(fetchWorkableMock).toHaveBeenCalledWith('token-2', '', expect.any(AbortSignal));
 
     const snap = await request(makeApp())
       .get('/jobs/runs/run-deep-sweep-1')

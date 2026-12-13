@@ -56,25 +56,59 @@ function isWin1252Encodable(cp: number): boolean {
   return WIN1252_EXTRA.has(cp);
 }
 
+/**
+ * Everything step 4 would keep unchanged: TAB/LF/CR, printable ASCII, Latin-1
+ * and the WIN1252 extras. A string made only of these needs no stripping,
+ * transliteration or replacement, so `sanitizeJobText` can return it as-is.
+ * Arrows, C0/C1 controls, lone surrogates and every other code point fail the
+ * fast path and take the slow one.
+ */
+const SAFE_JOB_TEXT_RE = new RegExp(
+  `^[\\t\\n\\r\\x20-\\x7e\\xa0-\\xff${[...WIN1252_EXTRA]
+    .map((cp) => `\\u{${cp.toString(16)}}`)
+    .join('')}]*$`,
+  'u',
+);
+
+/** Rebuild step 4 in bounded chunks so the build never retains a rope tree. */
+const SANITIZE_CHUNK_CHARS = 1024;
+
 export function sanitizeJobText(s: string): string {
   if (s == null) return '';
-  let str = String(s);
+  const str = String(s);
+  // Fast path: already WIN1252-safe. Returning the input avoids a full copy -
+  // and, before this guard existed, the per-character rebuild below.
+  if (SAFE_JOB_TEXT_RE.test(str)) return str;
+  let clean = str;
   // 1) Strip NUL + C0 controls (except TAB/LF/CR) + DEL + C1 controls.
   // eslint-disable-next-line no-control-regex
-  str = str.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u0080-\u009F]/g, '');
+  clean = clean.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u0080-\u009F]/g, '');
   // 2) Transliterate common non-WIN1252 symbols before the repertoire filter.
   for (const [re, replacement] of ARROW_TRANSLITERATIONS) {
-    str = str.replace(re, replacement);
+    clean = clean.replace(re, replacement);
   }
   // 3) Lone surrogates -> '?'.
-  str = str.replace(LONE_SURROGATE_RE, '?');
+  clean = clean.replace(LONE_SURROGATE_RE, '?');
   // 4) Anything left outside WIN1252 -> '?'. Iterate by code point so astral
   //    characters (emoji, CJK extensions) collapse to a single '?'.
+  //
+  // Build flat in bounded chunks and join. The old `out += ch` loop produced a
+  // left-deep cons-string (rope) that retained every intermediate node until
+  // the string was flattened: measured 5,000 x 5KB descriptions held 700MB
+  // after a GC, versus 29MB once flattened. A sweep batch holds thousands of
+  // descriptions at once, so those ropes alone reached the V8 heap limit
+  // (greenhouse shard OOM, run 49125154587).
   let out = '';
-  for (const ch of str) {
+  let chunk: string[] = [];
+  for (const ch of clean) {
     const cp = ch.codePointAt(0)!;
-    out += isWin1252Encodable(cp) ? ch : '?';
+    chunk.push(isWin1252Encodable(cp) ? ch : '?');
+    if (chunk.length >= SANITIZE_CHUNK_CHARS) {
+      out += chunk.join('');
+      chunk = [];
+    }
   }
+  if (chunk.length > 0) out += chunk.join('');
   return out;
 }
 

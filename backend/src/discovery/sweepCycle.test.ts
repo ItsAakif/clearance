@@ -213,7 +213,7 @@ describe('runSweepCycle - batch loop', () => {
       .filter((line: string) => line.startsWith('[sweep-cycle] batch='));
     expect(lines).toHaveLength(3);
     expect(lines[0]).toMatch(
-      /^\[sweep-cycle\] batch=1 boards=2 ok=1 failed=1 fetched=6 persisted=4 cursor=p2 elapsed=\d+\.\ds totalBoards=2$/,
+      /^\[sweep-cycle\] batch=1 boards=2 ok=1 failed=1 fetched=6 persisted=4 cursor=p2 elapsed=\d+\.\ds totalBoards=2 heap=\d+MB rss=\d+MB$/,
     );
     for (const line of lines) expect(line).not.toMatch(/https?:\/\//);
   });

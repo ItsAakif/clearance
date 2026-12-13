@@ -55,6 +55,15 @@ export interface SweepOptions {
   perBoardTimeoutMs: number;
   /** Optional provider filter; empty/undefined means every supported provider. */
   providers?: string[];
+  /**
+   * Estimated-byte budget for one in-memory dedupe+persist chunk. Rows
+   * accumulate across boards until their text reaches this size, then the
+   * chunk is deduped and persisted, so a 500-board/20k-row batch can no
+   * longer hold every description at once. Defaults to
+   * `DEFAULT_SWEEP_CHUNK_BYTES`; <= 0 disables chunking (one persist per
+   * batch, the pre-chunk behaviour).
+   */
+  maxChunkBytes?: number;
 }
 
 /** One board outcome handed to the registry write-back. */
@@ -96,6 +105,7 @@ export interface SweepDeps {
     token: string,
     query: string,
     companyName?: string,
+    signal?: AbortSignal,
   ): Promise<RawJob[]>;
   persist(rows: RawJob[]): Promise<number>;
   /**
@@ -133,6 +143,28 @@ export function sweepBackoffMs(failureCount: number): number {
 /** Bound a registry error string; the store must never receive an unbounded one. */
 export function boundPageError(text: string): string {
   return text.slice(0, PAGE_ERROR_MAX_CHARS);
+}
+
+/**
+ * Default per-chunk budget for the rows held before a dedupe+persist flush.
+ * 8 MiB of estimated text is roughly 1,500-2,500 typical descriptions, small
+ * enough that the per-row copies made by dedupe/upsert stay far from the
+ * Node heap limit even with several chunks in flight.
+ */
+export const DEFAULT_SWEEP_CHUNK_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Cheap per-row heap estimate: the length of the text fields (UTF-16 code
+ * units; descriptions dominate and are overwhelmingly ASCII). This is a
+ * budget knob, not a byte-accurate measurement - over-counting is safe.
+ */
+function estimatedRowBytes(row: RawJob): number {
+  let total = 0;
+  const fields = [row.description, row.title, row.company, row.location, row.sourceUrl, row.applyUrl];
+  for (const value of fields) {
+    if (typeof value === 'string') total += value.length;
+  }
+  return total;
 }
 
 const GONE_STATUSES = new Set([404, 410]);
@@ -256,14 +288,30 @@ function positiveInt(value: number, fallback: number): number {
   return floored > 0 ? floored : fallback;
 }
 
-async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+async function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  onTimeout?: () => void,
+): Promise<T> {
   if (!Number.isFinite(ms) || ms <= 0) return promise;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       promise,
       new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new SweepTimeoutError(ms)), ms);
+        timer = setTimeout(() => {
+          // Reject first so the race always settles with `timeout`; the abort
+          // is best-effort and must not win the race with its AbortError.
+          reject(new SweepTimeoutError(ms));
+          // Abort the underlying request: without this the adapter keeps
+          // downloading/parsing the timed-out board and its response body
+          // stays reachable long after the worker moved on.
+          try {
+            onTimeout?.();
+          } catch {
+            // Aborting is best-effort; the timeout rejection above matters.
+          }
+        }, ms);
       }),
     ]);
   } finally {
@@ -300,8 +348,15 @@ function failureReason(error: unknown): string {
  *   `failures` and never rejects the batch.
  * - New boards stop being launched once `rowsFetched >= maxRows`; already
  *   in-flight boards are allowed to finish.
- * - The collected rows are deduped with `dedupeJobs` before a single
- *   `persist` call.
+ * - Rows accumulate in a buffer bounded by `maxChunkBytes` (estimated text);
+ *   a full buffer is deduped (`dedupeJobs`) and persisted before more boards
+ *   launch, and the tail is persisted at the end. One batch therefore holds a
+ *   bounded slice of descriptions, not every fetched row at once.
+ * - A board fetch that exceeds `perBoardTimeoutMs` is aborted (the signal is
+ *   threaded to adapters that accept one), so its response body cannot keep
+ *   downloading after the worker moved on.
+ * - A chunk persist failure is NOT a board outcome: it rejects the batch (so
+ *   the caller keeps its cursor) and is never counted as a failed board.
  * - Every outcome is written back through `recordPageResult` (best-effort:
  *   a write-back error is logged and never fails the batch).
  * - `nextCursor` is the last processed page id (the caller's cursor is kept
@@ -340,7 +395,66 @@ export async function sweepBoards(deps: SweepDeps, options: SweepOptions): Promi
 
   if (pages.length === 0) return result;
 
-  const collected: RawJob[] = [];
+  const maxChunkBytes =
+    options.maxChunkBytes === undefined
+      ? DEFAULT_SWEEP_CHUNK_BYTES
+      : Math.max(0, Math.floor(options.maxChunkBytes));
+
+  // Bounded persist buffer: at most ~maxChunkBytes of estimated row text is
+  // held here before it is deduped and persisted. The batch's peak heap is
+  // therefore budget + the boards a worker wave still has in flight, instead
+  // of every description in the batch (which is what OOM'd the greenhouse
+  // shard at ~2GB: thousands of sanitized descriptions plus their dedupe and
+  // upsert copies were all live at once).
+  let buffer: RawJob[] = [];
+  let bufferBytes = 0;
+  let flushInFlight: Promise<void> | null = null;
+  // Cross-chunk dedupe: dedupeJobs runs per bounded chunk, and this set skips
+  // a later row whose canonicalKey was already persisted in an earlier chunk.
+  // Field precedence and the `sources` union are therefore per-chunk, not
+  // per-batch, and a cross-chunk duplicate that would only match through a
+  // weaker/chained dedupe tier can be upserted again. No row is lost: the
+  // upsert collapses repeats on the same source + externalId, so the final
+  // database rows stay idempotent.
+  const persistedKeys = new Set<string>();
+
+  const persistBuffer = async (): Promise<void> => {
+    if (flushInFlight !== null) {
+      await flushInFlight;
+      return;
+    }
+    if (buffer.length === 0) return;
+    const rows = buffer;
+    buffer = [];
+    bufferBytes = 0;
+    flushInFlight = (async () => {
+      const deduped = dedupeJobs(rows);
+      if (deduped.length === 0) return;
+      const fresh = deduped.filter((row) => {
+        // dedupeJobs attaches canonicalKey at runtime; the jobIdentity wrapper
+        // narrows its return type to RawJob, hence the structural read.
+        const key =
+          (row as { canonicalKey?: string }).canonicalKey ??
+          `${row.source}||${row.externalId ?? ''}||${row.sourceUrl ?? ''}`;
+        if (persistedKeys.has(key)) return false;
+        persistedKeys.add(key);
+        return true;
+      });
+      if (fresh.length > 0) result.rowsPersisted += await deps.persist(fresh);
+    })();
+    try {
+      await flushInFlight;
+    } finally {
+      flushInFlight = null;
+    }
+  };
+
+  const flushOverBudget = async (): Promise<void> => {
+    while (maxChunkBytes > 0 && bufferBytes >= maxChunkBytes) {
+      await persistBuffer();
+    }
+  };
+
   let nextIndex = 0;
   let processed = 0;
 
@@ -359,27 +473,57 @@ export async function sweepBoards(deps: SweepDeps, options: SweepOptions): Promi
     }
   };
 
+  /**
+   * Claim the next board. Synchronous on purpose: the check + increment cannot
+   * interleave with another worker, so the launched prefix stays exact.
+   */
+  const claimPage = (): SweepPage | null => {
+    // Checked before every launch: once the row cap is reached no NEW board
+    // starts, but workers already awaiting a fetch still finish.
+    if (result.rowsFetched >= maxRows) return null;
+    if (nextIndex >= pages.length) return null;
+    const page = pages[nextIndex];
+    nextIndex += 1;
+    processed += 1;
+    result.boards = processed;
+    return page;
+  };
+
   const worker = async (): Promise<void> => {
     for (;;) {
-      // Checked before every launch: once the row cap is reached no NEW board
-      // starts, but workers already awaiting a fetch still finish.
-      if (result.rowsFetched >= maxRows) return;
-      const index = nextIndex;
-      if (index >= pages.length) return;
-      nextIndex += 1;
-      const page = pages[index];
+      // Budget gate: do not launch another board while the buffer is over the
+      // chunk budget; wait for the flush instead of growing the batch.
+      if (maxChunkBytes > 0 && bufferBytes >= maxChunkBytes) {
+        await flushOverBudget();
+      }
+      const page = claimPage();
+      if (page === null) return;
 
-      processed += 1;
-      result.boards = processed;
       const companyName =
         typeof page.companyName === 'string' ? page.companyName.trim() : '';
+      const controller = new AbortController();
+      let fetchedOk = false;
       try {
         const fetched = await withTimeout(
           companyName.length > 0
-            ? deps.fetchBoard(page.provider, page.boardToken, SWEEP_EMPTY_QUERY, companyName)
-            : deps.fetchBoard(page.provider, page.boardToken, SWEEP_EMPTY_QUERY),
+            ? deps.fetchBoard(
+                page.provider,
+                page.boardToken,
+                SWEEP_EMPTY_QUERY,
+                companyName,
+                controller.signal,
+              )
+            : deps.fetchBoard(
+                page.provider,
+                page.boardToken,
+                SWEEP_EMPTY_QUERY,
+                undefined,
+                controller.signal,
+              ),
           options.perBoardTimeoutMs,
+          () => controller.abort(),
         );
+        fetchedOk = true;
         // The adapter returns the board token as `company` for many boards.
         // The registry's name replaces that token when present, but a real
         // name another adapter already supplied is never overwritten.
@@ -393,9 +537,21 @@ export async function sweepBoards(deps: SweepDeps, options: SweepOptions): Promi
             : fetched;
         result.ok += 1;
         result.rowsFetched += rows.length;
-        if (rows.length > 0) collected.push(...rows);
+        if (rows.length > 0) {
+          for (const row of rows) {
+            buffer.push(row);
+            bufferBytes += estimatedRowBytes(row);
+          }
+        }
+        // Flush before the registry write-back: the buffer is the memory
+        // hotspot, the (best-effort, single-row) write-back is not.
+        await flushOverBudget();
         await record(page.id, { ok: true, rows: rows.length });
       } catch (error) {
+        // A failure after the fetch resolved is a buffer/persist failure, not
+        // a board outcome: rethrow it so the batch fails loudly (as it did
+        // before chunking) instead of backing off a board that answered.
+        if (fetchedOk) throw error;
         const reason = failureReason(error);
         result.failed += 1;
         result.failures.push({
@@ -424,13 +580,9 @@ export async function sweepBoards(deps: SweepDeps, options: SweepOptions): Promi
   // board happened to settle last.
   if (processed > 0) result.nextCursor = pages[processed - 1].id;
 
-  // `dedupeJobs` is the single tiered implementation used by every discovery
-  // path; it also unions `sources`, so the persisted survivor keeps every
-  // board that saw it.
-  const deduped = dedupeJobs(collected);
-  if (deduped.length > 0) {
-    result.rowsPersisted = await deps.persist(deduped);
-  }
+  // Drain the tail chunk. Every worker has awaited its own flush, so no
+  // persist is in flight here.
+  await persistBuffer();
 
   return result;
 }

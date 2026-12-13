@@ -219,6 +219,13 @@ function seconds(ms: number): string {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
+/** Per-batch process memory, so a slow leak/OOM is visible in the sweep log. */
+function memorySummary(): string {
+  const usage = process.memoryUsage();
+  const mb = (bytes: number): number => Math.round(bytes / (1024 * 1024));
+  return `heap=${mb(usage.heapUsed)}MB rss=${mb(usage.rss)}MB`;
+}
+
 function parseStamp(raw: string): Date | null {
   if (typeof raw !== 'string' || raw.length === 0) return null;
   const date = new Date(raw);
@@ -340,7 +347,7 @@ export async function runSweepCycle(
       `${LOG_PREFIX} batch=${progress.batch} boards=${progress.boards} ok=${progress.ok} ` +
         `failed=${progress.failed} fetched=${progress.fetched} persisted=${progress.persisted} ` +
         `cursor=${progress.cursor} elapsed=${seconds(progress.elapsedMs)} ` +
-        `totalBoards=${sweptBoards}`,
+        `totalBoards=${sweptBoards} ${memorySummary()}`,
     );
     deps.onBatch?.(progress);
 
