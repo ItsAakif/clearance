@@ -141,6 +141,9 @@ jobs:
   merge:
     name: merge-and-release
     needs: shard
+    # Still run after a failed shard so the available artifacts are merged and
+    # published for diagnosis, but a partial snapshot must never become
+    # releases/latest: the release step marks it prerelease below.
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -178,8 +181,11 @@ jobs:
         with:
           tag_name: ${{ steps.tag.outputs.name }}
           name: Catalogue snapshot ${{ steps.tag.outputs.name }}
+          prerelease: ${{ needs.shard.result != 'success' }}
           body: |
             Daily normalized catalogue snapshot.
+
+            A release marked prerelease is an incomplete snapshot: at least one provider shard failed.
 
             - `catalogue.jsonl.gz` - one JSON record per active listing (gzip JSONL).
             - `manifest.json` - version, count, per-source counts, sha256, filename, minAppVersion.
