@@ -20,10 +20,13 @@
 //   isActive and all verification fields are create-only (page re-match is a
 //   no-op update), so operator deactivations survive re-imports.
 // - Over-long URLs (>1024 chars) are SKIPPED + reported, never fatal.
+// - Resilient streaming: a CSV connection dropped mid-body is retried (max 6
+//   attempts) by re-reading the header and skipping the rows already yielded,
+//   so no row is lost and none is yielded twice.
 // - --dry-run writes NOTHING and reports per-provider / per-tier counts.
 // - No secrets are ever logged (DATABASE_URL is read but never printed).
 
-import { createInterface } from 'node:readline';
+import { createInterface, type Interface } from 'node:readline';
 import { Readable } from 'node:stream';
 import { Prisma, PrismaClient } from '@prisma/client';
 import {
@@ -45,6 +48,18 @@ import {
 } from '../src/registry/importer.js';
 
 const USER_AGENT = 'ClearanceRegistryBot/1.0 (+https://clearance.app; registry seed import)';
+
+/** Total CSV stream attempts: the first try plus 5 resumes. */
+const STREAM_MAX_ATTEMPTS = 6;
+
+/** Backoff before retries 1..5 (2s, 5s, 10s, 20s, 30s). */
+const STREAM_RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 20_000, 30_000];
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
 
 interface CliArgs {
   dataset: string;
@@ -88,32 +103,64 @@ async function fetchText(url: string, maxBytes: number): Promise<string> {
   return text;
 }
 
-/** Stream CSV data rows as SourceRows without ever materializing the file. */
+/**
+ * Stream CSV data rows as SourceRows without ever materializing the file.
+ * A connection dropped mid-body (undici "terminated") is retried with resume:
+ * reconnect, re-read + validate the header, skip exactly the rows already
+ * yielded, then continue. rowsRead is the resume cursor and the sourceRef
+ * counter, so a resumed attempt yields exactly the next unseen row.
+ */
 async function* streamCsvRows(
   manifest: DatasetManifest,
   limit: number | null,
 ): AsyncGenerator<SourceRow, { rowsRead: number }, void> {
-  const res = await fetch(manifest.sourceUrl, { headers: { 'User-Agent': USER_AGENT } });
-  if (!res.ok || res.body === null) {
-    throw new Error(`fetch failed: HTTP ${res.status} for ${manifest.sourceUrl}`);
-  }
-  const lines = createInterface({ input: Readable.fromWeb(res.body as never) });
   let rowsRead = 0;
-  let urlIdx = -1;
-  let headerSeen = false;
-  for await (const line of lines) {
-    if (line.trim() === '') continue;
-    if (!headerSeen) {
-      headerSeen = true;
-      const header = parseCsvRecord(line).map((h) => h.trim().toLowerCase());
-      urlIdx = header.indexOf('canonical_url');
-      if (urlIdx === -1) throw new Error('CSV header lacks canonical_url column');
-      continue;
-    }
+  for (let attempt = 1; attempt <= STREAM_MAX_ATTEMPTS; attempt++) {
+    // A retry can follow a drop that happened after the last wanted row was
+    // already yielded; there is nothing left to fetch in that case.
     if (limit !== null && rowsRead >= limit) break;
-    rowsRead += 1;
-    const fields = parseCsvRecord(line);
-    yield { url: (fields[urlIdx] ?? '').trim(), sourceRef: `row:${rowsRead}` };
+    let lines: Interface | null = null;
+    try {
+      const res = await fetch(manifest.sourceUrl, { headers: { 'User-Agent': USER_AGENT } });
+      if (!res.ok || res.body === null) {
+        throw new Error(`fetch failed: HTTP ${res.status} for ${manifest.sourceUrl}`);
+      }
+      lines = createInterface({ input: Readable.fromWeb(res.body as never) });
+      let urlIdx = -1;
+      let headerSeen = false;
+      // Resume cursor: skip exactly the data rows already yielded. The
+      // counting matches the read loop below (non-empty lines after header).
+      let skipRemaining = rowsRead;
+      for await (const line of lines) {
+        if (line.trim() === '') continue;
+        if (!headerSeen) {
+          headerSeen = true;
+          const header = parseCsvRecord(line).map((h) => h.trim().toLowerCase());
+          urlIdx = header.indexOf('canonical_url');
+          if (urlIdx === -1) throw new Error('CSV header lacks canonical_url column');
+          continue;
+        }
+        if (skipRemaining > 0) {
+          skipRemaining -= 1;
+          continue;
+        }
+        if (limit !== null && rowsRead >= limit) break;
+        rowsRead += 1;
+        const fields = parseCsvRecord(line);
+        yield { url: (fields[urlIdx] ?? '').trim(), sourceRef: `row:${rowsRead}` };
+      }
+      lines.close();
+      return { rowsRead };
+    } catch (err) {
+      lines?.close();
+      if (attempt >= STREAM_MAX_ATTEMPTS) throw err;
+      const delayMs = STREAM_RETRY_DELAYS_MS[Math.min(attempt, STREAM_RETRY_DELAYS_MS.length) - 1];
+      const reason = err instanceof Error ? err.message : String(err);
+      console.log(
+        `[import] stream interrupted after ${rowsRead} rows (${reason}); retry ${attempt}/${STREAM_MAX_ATTEMPTS} in ${delayMs / 1000}s`,
+      );
+      await sleep(delayMs);
+    }
   }
   return { rowsRead };
 }
