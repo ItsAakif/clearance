@@ -3,7 +3,7 @@
 
 import { z } from 'zod';
 import { BadRequestError } from './errors.js';
-import { allSourceIds } from '../jobSources/providerRegistry.js';
+import { JOB_SOURCE_IDS } from '../jobSources/sourceIds.js';
 // Re-exported from the leaf module `./seniority.js` (import-cycle break, see
 // that file): every existing `seniorityEnum` import site keeps working.
 export { seniorityEnum } from './seniority.js';
@@ -222,13 +222,14 @@ export const updateModelSettingsSchema = z
 
 // ==================== JOB DISCOVERY SCHEMAS ====================
 // Canonical job source list: the set of JobListing.source values the app can
-// return. Derived from the provider registry (Wave 1, ADR-025) - membership
-// AND order both come from allSourceIds() (Wave-0 display order, pinned by
-// the tests below). Previously a hand-maintained const kept in step with
-// SOURCES in src/pages/Jobs.tsx (frontend) - T310; the frontend copy is
-// removed separately (T625).
+// return. The ordered vocabulary lives in the leaf `jobSources/sourceIds.ts`
+// so validation never loads the provider registry stack; providerRegistry's
+// allSourceIds() remains the runtime derivation and tests guard drift.
+// Previously a hand-maintained const kept in step with SOURCES in
+// src/pages/Jobs.tsx (frontend) - T310; the frontend copy is removed separately
+// (T625).
 // Board types (jobBoardCreateSchema below) are a separate contract; do not merge.
-const registrySourceIds = allSourceIds();
+const registrySourceIds = JOB_SOURCE_IDS;
 if (registrySourceIds.length === 0) {
   throw new Error('Provider registry must declare at least one job source id');
 }

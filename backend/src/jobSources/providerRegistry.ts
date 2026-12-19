@@ -112,7 +112,6 @@ import {
   SUPPORTED_SCRAPER_PROVIDERS,
 } from './adapters/scraper.js';
 import type { JobSourceConfig, RawJob } from './index.js';
-import { searchJobs } from './search.js';
 import { runDorking } from '../dorking/index.js';
 import {
   fetchAggregator,
@@ -253,9 +252,12 @@ export const PROVIDERS: readonly ProviderDescriptor[] = [
     // not a misconfiguration - so no required fields here.
     requires: [],
     explain: 'Run as a web search via your Tavily/Exa key (or the keyless fallback).',
-    handler: (c) => {
+    // Lazily imported (like the browser descriptor below) so importing this
+    // registry does not pull search.ts -> keyManager -> Prisma/env at boot.
+    handler: async (c) => {
       const effectiveQuery = (c.query || '').trim() || (c.searchQuery || '').trim();
-      if (!effectiveQuery) return Promise.resolve([]);
+      if (!effectiveQuery) return [];
+      const { searchJobs } = await import('./search.js');
       return searchJobs(
         { query: effectiveQuery, site: c.searchSite, maxResults: 10 },
         c.userId,
@@ -569,6 +571,9 @@ export function sourceIdsFor(type: string): readonly string[] {
 }
 
 export function allSourceIds(): readonly string[] {
+  // The leaf `jobSources/sourceIds.ts` holds the same ordered vocabulary so
+  // shared/validation.ts does not pull the whole provider stack; this function
+  // stays the runtime derivation and sourceIds.test.ts guards that both agree.
   // Canonical filterable vocabulary (Wave-0 JOB_SOURCE_VALUES, 17 ids, grown
   // additively by Wave 4: workable, bamboohr, breezyhr, jobvite (T681) plus
   // teamtailor, pinpoint, freshteam (T682) plus career-page (T683)) in
